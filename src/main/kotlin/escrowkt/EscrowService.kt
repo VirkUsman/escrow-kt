@@ -123,6 +123,10 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
     fun release(c: Connection, escrowId: UUID, milestoneId: UUID, amount: Long?): MilestoneView =
         settle(c, escrowId, milestoneId, Action.RELEASE, amount)
 
+    /** Returns money to the buyer, fully by default or partially when [amount] is given. */
+    fun refund(c: Connection, escrowId: UUID, milestoneId: UUID, amount: Long?): MilestoneView =
+        settle(c, escrowId, milestoneId, Action.REFUND, amount)
+
     private data class Locked(val state: MilestoneState, val amount: Long, val released: Long, val refunded: Long) {
         val remaining get() = amount - released - refunded
     }

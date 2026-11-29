@@ -17,7 +17,7 @@ object TestDb {
             c.createStatement().use { st ->
                 val tables = mutableListOf<String>()
                 st.executeQuery(
-                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> 'flyway_schema_history'",
+                    "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename NOT IN ('flyway_schema_history', 'milestone_transitions')",
                 ).use { rs -> while (rs.next()) tables += rs.getString(1) }
                 if (tables.isNotEmpty()) st.execute("TRUNCATE ${tables.joinToString(", ")} CASCADE")
             }

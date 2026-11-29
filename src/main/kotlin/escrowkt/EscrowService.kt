@@ -127,6 +127,29 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
     fun refund(c: Connection, escrowId: UUID, milestoneId: UUID, amount: Long?): MilestoneView =
         settle(c, escrowId, milestoneId, Action.REFUND, amount)
 
+    /**
+     * Opens a dispute on a funded milestone. The milestone moves to DISPUTED, which the transition
+     * table only lets leave through resolution, so release and refund are refused until then.
+     */
+    fun openDispute(c: Connection, escrowId: UUID, milestoneId: UUID, openedBy: String, reason: String): DisputeView {
+        val opener = parseId(openedBy, "openedBy")
+        if (reason.isBlank()) throw InvalidRequest("reason must not be blank")
+        val m = lock(c, escrowId, milestoneId)
+        val t = escrowTerms(c, escrowId)
+        if (opener != t.buyer && opener != t.seller) throw InvalidRequest("only the buyer or the seller can open a dispute")
+        val to = Transitions.next(m.state, Action.DISPUTE, m.remaining)
+        c.prepareStatement("UPDATE milestones SET state = ? WHERE id = ? AND state = ?").use { ps ->
+            ps.setString(1, to.name); ps.setObject(2, milestoneId); ps.setString(3, m.state.name)
+            check(ps.executeUpdate() == 1) { "milestone $milestoneId moved while locked" }
+        }
+        val id = UUID.randomUUID()
+        c.prepareStatement("INSERT INTO disputes (id, milestone_id, opened_by, reason, opened_at) VALUES (?, ?, ?, ?, ?)").use { ps ->
+            ps.setObject(1, id); ps.setObject(2, milestoneId); ps.setObject(3, opener); ps.setString(4, reason.trim())
+            ps.setTimestamp(5, java.sql.Timestamp.from(clock.instant())); ps.executeUpdate()
+        }
+        return DisputeView(id.toString(), milestoneId.toString(), opener.toString(), reason.trim(), "OPEN", null, null)
+    }
+
     private data class Locked(val state: MilestoneState, val amount: Long, val released: Long, val refunded: Long) {
         val remaining get() = amount - released - refunded
     }

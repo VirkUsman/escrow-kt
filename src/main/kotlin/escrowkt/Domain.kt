@@ -33,3 +33,14 @@ class InvalidRequest(message: String) : RuntimeException(message)
 
 /** Maps to HTTP 404. */
 class NotFound(message: String) : RuntimeException(message)
+
+@Serializable
+data class DisputeView(
+    val id: String,
+    val milestoneId: String,
+    val openedBy: String,
+    val reason: String,
+    val status: String,
+    val toSeller: Long?,
+    val toBuyer: Long?,
+)

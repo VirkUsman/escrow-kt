@@ -115,6 +115,86 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
         return milestone(c, milestoneId)
     }
 
+    /**
+     * Releases money to the seller (less the platform fee), fully by default or partially when
+     * [amount] is given. The milestone row is locked with FOR UPDATE, so parallel releases and
+     * refunds on one milestone queue up and each sees what the one before it left.
+     */
+    fun release(c: Connection, escrowId: UUID, milestoneId: UUID, amount: Long?): MilestoneView =
+        settle(c, escrowId, milestoneId, Action.RELEASE, amount)
+
+    private data class Locked(val state: MilestoneState, val amount: Long, val released: Long, val refunded: Long) {
+        val remaining get() = amount - released - refunded
+    }
+
+    private fun lock(c: Connection, escrowId: UUID, milestoneId: UUID): Locked =
+        c.prepareStatement("SELECT state, amount, released_amount, refunded_amount FROM milestones WHERE id = ? AND escrow_id = ? FOR UPDATE").use { ps ->
+            ps.setObject(1, milestoneId); ps.setObject(2, escrowId)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) throw NotFound("milestone $milestoneId does not belong to escrow $escrowId")
+                Locked(MilestoneState.valueOf(rs.getString(1)), rs.getLong(2), rs.getLong(3), rs.getLong(4))
+            }
+        }
+
+    private fun settle(c: Connection, escrowId: UUID, milestoneId: UUID, action: Action, requested: Long?): MilestoneView {
+        val m = lock(c, escrowId, milestoneId)
+        Transitions.refuseIfNotAllowed(m.state, action)
+        val x = requested ?: m.remaining
+        if (x <= 0) throw InvalidRequest("amount must be a positive number of minor units")
+        if (x > m.remaining) throw IllegalTransition("EXCEEDS_REMAINING", "amount $x is more than the ${m.remaining} left in escrow")
+        val to = Transitions.next(m.state, action, m.remaining - x)
+        val column = if (action == Action.RELEASE) "released_amount" else "refunded_amount"
+        val updated = c.prepareStatement("UPDATE milestones SET $column = $column + ?, state = ? WHERE id = ? AND state = ?").use { ps ->
+            ps.setLong(1, x); ps.setString(2, to.name); ps.setObject(3, milestoneId); ps.setString(4, m.state.name)
+            ps.executeUpdate()
+        }
+        check(updated == 1) { "milestone $milestoneId moved while locked" }
+        val terms = escrowTerms(c, escrowId)
+        if (action == Action.RELEASE) payRelease(c, escrowId, milestoneId, terms, x)
+        else payTo(c, escrowId, milestoneId, "REFUND", terms.buyer, x, Accounts.holding(escrowId))
+        return milestone(c, milestoneId)
+    }
+
+    private data class Terms(val buyer: UUID, val seller: UUID, val feeParty: UUID?, val feeBps: Int)
+
+    private fun escrowTerms(c: Connection, escrowId: UUID): Terms =
+        c.prepareStatement("SELECT buyer_id, seller_id, fee_party_id, fee_bps FROM escrows WHERE id = ?").use { ps ->
+            ps.setObject(1, escrowId)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) throw NotFound("escrow $escrowId does not exist")
+                Terms(rs.getObject(1, UUID::class.java), rs.getObject(2, UUID::class.java), rs.getObject(3, UUID::class.java), rs.getInt(4))
+            }
+        }
+
+    /** Platform fee in minor units, rounded down. The seller gets the rest, so no unit is lost. */
+    internal fun feeOn(amount: Long, feeBps: Int): Long = amount * feeBps / 10_000
+
+    private fun payRelease(c: Connection, escrowId: UUID, milestoneId: UUID, t: Terms, x: Long) {
+        val fee = if (t.feeParty != null) feeOn(x, t.feeBps) else 0L
+        val lines = buildList {
+            add(Line(Accounts.holding(escrowId), -x))
+            add(Line(Accounts.payable(t.seller), x - fee))
+            if (fee > 0) add(Line(Accounts.payable(t.feeParty!!), fee))
+        }
+        val entry = Ledger.post(c, "RELEASE", lines, escrowId, milestoneId)
+        queuePayout(c, t.seller, escrowId, milestoneId, x - fee, "RELEASE", entry)
+        if (fee > 0) queuePayout(c, t.feeParty!!, escrowId, milestoneId, fee, "FEE", entry)
+    }
+
+    private fun payTo(c: Connection, escrowId: UUID, milestoneId: UUID, reason: String, party: UUID, x: Long, from: String) {
+        val entry = Ledger.post(c, reason, listOf(Line(from, -x), Line(Accounts.payable(party), x)), escrowId, milestoneId)
+        queuePayout(c, party, escrowId, milestoneId, x, reason, entry)
+    }
+
+    private fun queuePayout(c: Connection, party: UUID, escrowId: UUID, milestoneId: UUID, amount: Long, reason: String, entry: Long) {
+        c.prepareStatement(
+            "INSERT INTO payout_items (party_id, escrow_id, milestone_id, amount, reason, source_entry_id) VALUES (?, ?, ?, ?, ?, ?)",
+        ).use { ps ->
+            ps.setObject(1, party); ps.setObject(2, escrowId); ps.setObject(3, milestoneId)
+            ps.setLong(4, amount); ps.setString(5, reason); ps.setLong(6, entry); ps.executeUpdate()
+        }
+    }
+
     /** Why a conditional UPDATE matched no row: the milestone is missing, or it is in the wrong state. */
     internal fun whyNotAllowed(c: Connection, escrowId: UUID, milestoneId: UUID, action: Action): RuntimeException {
         val state = c.prepareStatement("SELECT state FROM milestones WHERE id = ? AND escrow_id = ?").use { ps ->

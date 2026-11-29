@@ -100,7 +100,7 @@ Three consecutive runs of the final code:
 
 The sweep figures come from runs of 0.05 to 0.12 seconds, so they are noisy. The last row is the worst case: every release locks the same row, so they run one after another and the rate is the inverse of one transaction's latency.
 
-Before the round-trip work, the first measured run was 881 milestones/s and 198 contended releases/s (one journal entry took two statements, release read the escrow terms and the milestone separately, and payout rows were inserted one at a time). Posting an entry and its lines in one statement, joining the escrow terms into the lock query, batching the payout insert and using `UPDATE ... RETURNING` cut a release from eight round trips to five.
+Before the round-trip work, the first measured run was 881 milestones/s and 198 contended releases/s (one journal entry took two statements, release read the escrow terms and the milestone separately, and payout rows were inserted one at a time). Posting an entry and its lines in one statement, joining the escrow terms into the lock query, batching the payout insert and using `UPDATE ... RETURNING` cut a release (with a fee) from eight SQL statements to four.
 
 ## Limits
 

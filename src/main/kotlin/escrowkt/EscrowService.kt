@@ -100,19 +100,19 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
      * told so. The ledger entry moves the money from outside into the escrow's holding account.
      */
     fun fund(c: Connection, escrowId: UUID, milestoneId: UUID): MilestoneView {
-        val amount = c.prepareStatement(
-            "UPDATE milestones SET state = 'FUNDED', funded_at = ? WHERE id = ? AND escrow_id = ? AND state = 'PENDING' RETURNING amount",
+        val view = c.prepareStatement(
+            "UPDATE milestones SET state = 'FUNDED', funded_at = ? WHERE id = ? AND escrow_id = ? AND state = 'PENDING' RETURNING $VIEW_COLUMNS",
         ).use { ps ->
             ps.setTimestamp(1, java.sql.Timestamp.from(clock.instant()))
             ps.setObject(2, milestoneId); ps.setObject(3, escrowId)
-            ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
+            ps.executeQuery().use { rs -> if (rs.next()) viewOf(rs) else null }
         } ?: throw whyNotAllowed(c, escrowId, milestoneId, Action.FUND)
         Ledger.post(
             c, "FUND",
-            listOf(Line(Accounts.EXTERNAL, -amount), Line(Accounts.holding(escrowId), amount)),
+            listOf(Line(Accounts.EXTERNAL, -view.amount), Line(Accounts.holding(escrowId), view.amount)),
             escrowId, milestoneId,
         )
-        return milestone(c, milestoneId)
+        return view
     }
 
     /**

@@ -150,6 +150,46 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
         return DisputeView(id.toString(), milestoneId.toString(), opener.toString(), reason.trim(), "OPEN", null, null)
     }
 
+    /**
+     * Resolves the open dispute by splitting everything still in escrow between seller and buyer.
+     * The split must add up to exactly what is left. The seller's share carries the platform fee
+     * like any release. One ledger entry moves the money, and the milestone ends SETTLED.
+     */
+    fun resolveDispute(c: Connection, escrowId: UUID, milestoneId: UUID, toSeller: Long, toBuyer: Long): DisputeView {
+        val m = lock(c, escrowId, milestoneId)
+        Transitions.refuseIfNotAllowed(m.state, Action.RESOLVE)
+        if (toSeller < 0 || toBuyer < 0) throw InvalidRequest("split amounts cannot be negative")
+        if (toSeller + toBuyer != m.remaining) {
+            throw InvalidRequest("split ${toSeller + toBuyer} must equal the ${m.remaining} left in escrow")
+        }
+        val to = Transitions.next(m.state, Action.RESOLVE)
+        c.prepareStatement("UPDATE milestones SET released_amount = released_amount + ?, refunded_amount = refunded_amount + ?, state = ? WHERE id = ? AND state = ?").use { ps ->
+            ps.setLong(1, toSeller); ps.setLong(2, toBuyer); ps.setString(3, to.name); ps.setObject(4, milestoneId); ps.setString(5, m.state.name)
+            check(ps.executeUpdate() == 1) { "milestone $milestoneId moved while locked" }
+        }
+        val t = escrowTerms(c, escrowId)
+        val fee = if (t.feeParty != null) feeOn(toSeller, t.feeBps) else 0L
+        val lines = buildList {
+            add(Line(Accounts.holding(escrowId), -m.remaining))
+            if (toSeller - fee > 0) add(Line(Accounts.payable(t.seller), toSeller - fee))
+            if (fee > 0) add(Line(Accounts.payable(t.feeParty!!), fee))
+            if (toBuyer > 0) add(Line(Accounts.payable(t.buyer), toBuyer))
+        }
+        val entry = Ledger.post(c, "RESOLUTION", lines, escrowId, milestoneId)
+        if (toSeller - fee > 0) queuePayout(c, t.seller, escrowId, milestoneId, toSeller - fee, "RESOLUTION", entry)
+        if (fee > 0) queuePayout(c, t.feeParty!!, escrowId, milestoneId, fee, "FEE", entry)
+        if (toBuyer > 0) queuePayout(c, t.buyer, escrowId, milestoneId, toBuyer, "RESOLUTION", entry)
+        return c.prepareStatement(
+            "UPDATE disputes SET status = 'RESOLVED', to_seller = ?, to_buyer = ?, resolved_at = ? WHERE milestone_id = ? AND status = 'OPEN' RETURNING id, opened_by, reason",
+        ).use { ps ->
+            ps.setLong(1, toSeller); ps.setLong(2, toBuyer); ps.setTimestamp(3, java.sql.Timestamp.from(clock.instant())); ps.setObject(4, milestoneId)
+            ps.executeQuery().use { rs ->
+                check(rs.next()) { "disputed milestone $milestoneId has no open dispute row" }
+                DisputeView(rs.getString(1), milestoneId.toString(), rs.getString(2), rs.getString(3), "RESOLVED", toSeller, toBuyer)
+            }
+        }
+    }
+
     private data class Locked(val state: MilestoneState, val amount: Long, val released: Long, val refunded: Long) {
         val remaining get() = amount - released - refunded
     }

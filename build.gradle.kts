@@ -45,9 +45,23 @@ application {
 }
 
 tasks.test {
-    useJUnitPlatform()
+    useJUnitPlatform { excludeTags("benchmark") }
     testLogging {
         events("failed", "skipped")
         exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+// Throughput run, kept out of the normal suite: ./gradlew benchmark --no-daemon -i
+tasks.register<Test>("benchmark") {
+    description = "Runs the throughput measurements against a Testcontainers Postgres"
+    group = "verification"
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform { includeTags("benchmark") }
+    outputs.upToDateWhen { false }
+    testLogging {
+        showStandardStreams = true
+        events("failed")
     }
 }

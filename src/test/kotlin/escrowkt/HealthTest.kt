@@ -10,9 +10,11 @@ import kotlin.test.assertEquals
 class HealthTest {
     @Test
     fun healthAnswersOk() = testApplication {
-        application { module() }
+        application { module(testDeps()) }
         val r = client.get("/health")
         assertEquals(HttpStatusCode.OK, r.status)
         assertEquals("""{"status":"ok"}""", r.bodyAsText())
     }
 }
+
+fun testDeps(): Deps = Deps(TestDb.db, EscrowService(), IdempotentExecutor(TestDb.db))

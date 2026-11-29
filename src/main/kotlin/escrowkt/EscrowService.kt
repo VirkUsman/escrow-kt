@@ -135,7 +135,7 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
         val opener = parseId(openedBy, "openedBy")
         if (reason.isBlank()) throw InvalidRequest("reason must not be blank")
         val m = lock(c, escrowId, milestoneId)
-        val t = escrowTerms(c, escrowId)
+        val t = m.terms
         if (opener != t.buyer && opener != t.seller) throw InvalidRequest("only the buyer or the seller can open a dispute")
         val to = Transitions.next(m.state, Action.DISPUTE, m.remaining)
         c.prepareStatement("UPDATE milestones SET state = ? WHERE id = ? AND state = ?").use { ps ->
@@ -167,7 +167,7 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
             ps.setLong(1, toSeller); ps.setLong(2, toBuyer); ps.setString(3, to.name); ps.setObject(4, milestoneId); ps.setString(5, m.state.name)
             check(ps.executeUpdate() == 1) { "milestone $milestoneId moved while locked" }
         }
-        val t = escrowTerms(c, escrowId)
+        val t = m.terms
         val fee = if (t.feeParty != null) feeOn(toSeller, t.feeBps) else 0L
         val lines = buildList {
             add(Line(Accounts.holding(escrowId), -m.remaining))
@@ -176,9 +176,11 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
             if (toBuyer > 0) add(Line(Accounts.payable(t.buyer), toBuyer))
         }
         val entry = Ledger.post(c, "RESOLUTION", lines, escrowId, milestoneId)
-        if (toSeller - fee > 0) queuePayout(c, t.seller, escrowId, milestoneId, toSeller - fee, "RESOLUTION", entry)
-        if (fee > 0) queuePayout(c, t.feeParty!!, escrowId, milestoneId, fee, "FEE", entry)
-        if (toBuyer > 0) queuePayout(c, t.buyer, escrowId, milestoneId, toBuyer, "RESOLUTION", entry)
+        queuePayouts(c, escrowId, milestoneId, entry, buildList {
+            if (toSeller - fee > 0) add(Payout(t.seller, toSeller - fee, "RESOLUTION"))
+            if (fee > 0) add(Payout(t.feeParty!!, fee, "FEE"))
+            if (toBuyer > 0) add(Payout(t.buyer, toBuyer, "RESOLUTION"))
+        })
         return c.prepareStatement(
             "UPDATE disputes SET status = 'RESOLVED', to_seller = ?, to_buyer = ?, resolved_at = ? WHERE milestone_id = ? AND status = 'OPEN' RETURNING id, opened_by, reason",
         ).use { ps ->
@@ -190,16 +192,28 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
         }
     }
 
-    private data class Locked(val state: MilestoneState, val amount: Long, val released: Long, val refunded: Long) {
+    private data class Locked(
+        val state: MilestoneState, val amount: Long, val released: Long, val refunded: Long, val terms: Terms,
+    ) {
         val remaining get() = amount - released - refunded
     }
 
     private fun lock(c: Connection, escrowId: UUID, milestoneId: UUID): Locked =
-        c.prepareStatement("SELECT state, amount, released_amount, refunded_amount FROM milestones WHERE id = ? AND escrow_id = ? FOR UPDATE").use { ps ->
+        c.prepareStatement(
+            """
+            SELECT m.state, m.amount, m.released_amount, m.refunded_amount, e.buyer_id, e.seller_id, e.fee_party_id, e.fee_bps
+              FROM milestones m JOIN escrows e ON e.id = m.escrow_id
+             WHERE m.id = ? AND m.escrow_id = ?
+               FOR UPDATE OF m
+            """.trimIndent(),
+        ).use { ps ->
             ps.setObject(1, milestoneId); ps.setObject(2, escrowId)
             ps.executeQuery().use { rs ->
                 if (!rs.next()) throw NotFound("milestone $milestoneId does not belong to escrow $escrowId")
-                Locked(MilestoneState.valueOf(rs.getString(1)), rs.getLong(2), rs.getLong(3), rs.getLong(4))
+                Locked(
+                    MilestoneState.valueOf(rs.getString(1)), rs.getLong(2), rs.getLong(3), rs.getLong(4),
+                    Terms(rs.getObject(5, UUID::class.java), rs.getObject(6, UUID::class.java), rs.getObject(7, UUID::class.java), rs.getInt(8)),
+                )
             }
         }
 
@@ -211,30 +225,26 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
         if (x > m.remaining) throw IllegalTransition("EXCEEDS_REMAINING", "amount $x is more than the ${m.remaining} left in escrow")
         val to = Transitions.next(m.state, action, m.remaining - x)
         val column = if (action == Action.RELEASE) "released_amount" else "refunded_amount"
-        val updated = c.prepareStatement("UPDATE milestones SET $column = $column + ?, state = ? WHERE id = ? AND state = ?").use { ps ->
+        val view = c.prepareStatement(
+            "UPDATE milestones SET $column = $column + ?, state = ? WHERE id = ? AND state = ? RETURNING $VIEW_COLUMNS",
+        ).use { ps ->
             ps.setLong(1, x); ps.setString(2, to.name); ps.setObject(3, milestoneId); ps.setString(4, m.state.name)
-            ps.executeUpdate()
+            ps.executeQuery().use { rs ->
+                check(rs.next()) { "milestone $milestoneId moved while locked" }
+                viewOf(rs)
+            }
         }
-        check(updated == 1) { "milestone $milestoneId moved while locked" }
-        val terms = escrowTerms(c, escrowId)
-        if (action == Action.RELEASE) payRelease(c, escrowId, milestoneId, terms, x)
-        else payTo(c, escrowId, milestoneId, "REFUND", terms.buyer, x, Accounts.holding(escrowId))
-        return milestone(c, milestoneId)
+        if (action == Action.RELEASE) payRelease(c, escrowId, milestoneId, m.terms, x)
+        else payTo(c, escrowId, milestoneId, "REFUND", m.terms.buyer, x)
+        return view
     }
 
     private data class Terms(val buyer: UUID, val seller: UUID, val feeParty: UUID?, val feeBps: Int)
 
-    private fun escrowTerms(c: Connection, escrowId: UUID): Terms =
-        c.prepareStatement("SELECT buyer_id, seller_id, fee_party_id, fee_bps FROM escrows WHERE id = ?").use { ps ->
-            ps.setObject(1, escrowId)
-            ps.executeQuery().use { rs ->
-                if (!rs.next()) throw NotFound("escrow $escrowId does not exist")
-                Terms(rs.getObject(1, UUID::class.java), rs.getObject(2, UUID::class.java), rs.getObject(3, UUID::class.java), rs.getInt(4))
-            }
-        }
-
     /** Platform fee in minor units, rounded down. The seller gets the rest, so no unit is lost. */
     internal fun feeOn(amount: Long, feeBps: Int): Long = amount * feeBps / 10_000
+
+    private data class Payout(val party: UUID, val amount: Long, val reason: String)
 
     private fun payRelease(c: Connection, escrowId: UUID, milestoneId: UUID, t: Terms, x: Long) {
         val fee = if (t.feeParty != null) feeOn(x, t.feeBps) else 0L
@@ -244,21 +254,30 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
             if (fee > 0) add(Line(Accounts.payable(t.feeParty!!), fee))
         }
         val entry = Ledger.post(c, "RELEASE", lines, escrowId, milestoneId)
-        queuePayout(c, t.seller, escrowId, milestoneId, x - fee, "RELEASE", entry)
-        if (fee > 0) queuePayout(c, t.feeParty!!, escrowId, milestoneId, fee, "FEE", entry)
+        queuePayouts(c, escrowId, milestoneId, entry, buildList {
+            add(Payout(t.seller, x - fee, "RELEASE"))
+            if (fee > 0) add(Payout(t.feeParty!!, fee, "FEE"))
+        })
     }
 
-    private fun payTo(c: Connection, escrowId: UUID, milestoneId: UUID, reason: String, party: UUID, x: Long, from: String) {
-        val entry = Ledger.post(c, reason, listOf(Line(from, -x), Line(Accounts.payable(party), x)), escrowId, milestoneId)
-        queuePayout(c, party, escrowId, milestoneId, x, reason, entry)
+    private fun payTo(c: Connection, escrowId: UUID, milestoneId: UUID, reason: String, party: UUID, x: Long) {
+        val entry = Ledger.post(c, reason, listOf(Line(Accounts.holding(escrowId), -x), Line(Accounts.payable(party), x)), escrowId, milestoneId)
+        queuePayouts(c, escrowId, milestoneId, entry, listOf(Payout(party, x, reason)))
     }
 
-    private fun queuePayout(c: Connection, party: UUID, escrowId: UUID, milestoneId: UUID, amount: Long, reason: String, entry: Long) {
+    /** All payout rows for one ledger entry in a single statement. */
+    private fun queuePayouts(c: Connection, escrowId: UUID, milestoneId: UUID, entry: Long, payouts: List<Payout>) {
         c.prepareStatement(
-            "INSERT INTO payout_items (party_id, escrow_id, milestone_id, amount, reason, source_entry_id) VALUES (?, ?, ?, ?, ?, ?)",
+            """
+            INSERT INTO payout_items (party_id, escrow_id, milestone_id, amount, reason, source_entry_id)
+            SELECT t.party, ?, ?, t.amount, t.reason, ? FROM unnest(?::uuid[], ?::bigint[], ?::text[]) AS t(party, amount, reason)
+            """.trimIndent(),
         ).use { ps ->
-            ps.setObject(1, party); ps.setObject(2, escrowId); ps.setObject(3, milestoneId)
-            ps.setLong(4, amount); ps.setString(5, reason); ps.setLong(6, entry); ps.executeUpdate()
+            ps.setObject(1, escrowId); ps.setObject(2, milestoneId); ps.setLong(3, entry)
+            ps.setArray(4, c.createArrayOf("uuid", payouts.map { it.party }.toTypedArray()))
+            ps.setArray(5, c.createArrayOf("bigint", payouts.map { it.amount }.toTypedArray()))
+            ps.setArray(6, c.createArrayOf("text", payouts.map { it.reason }.toTypedArray()))
+            ps.executeUpdate()
         }
     }
 
@@ -273,12 +292,11 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
     }
 
     fun milestone(c: Connection, id: UUID): MilestoneView =
-        c.prepareStatement("SELECT id, seq, title, amount, released_amount, refunded_amount, state FROM milestones WHERE id = ?").use { ps ->
+        c.prepareStatement("SELECT $VIEW_COLUMNS FROM milestones WHERE id = ?").use { ps ->
             ps.setObject(1, id)
             ps.executeQuery().use { rs ->
                 if (!rs.next()) throw NotFound("milestone $id does not exist")
-                val amount = rs.getLong(4); val released = rs.getLong(5); val refunded = rs.getLong(6)
-                MilestoneView(rs.getString(1), rs.getInt(2), rs.getString(3), amount, released, refunded, amount - released - refunded, rs.getString(7))
+                viewOf(rs)
             }
         }
 
@@ -286,6 +304,13 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
         c.prepareStatement("SELECT 1 FROM parties WHERE id = ?").use { ps -> ps.setObject(1, id); ps.executeQuery().use { it.next() } }
 
     companion object {
+        private const val VIEW_COLUMNS = "id, seq, title, amount, released_amount, refunded_amount, state"
+
+        private fun viewOf(rs: java.sql.ResultSet): MilestoneView {
+            val amount = rs.getLong(4); val released = rs.getLong(5); val refunded = rs.getLong(6)
+            return MilestoneView(rs.getString(1), rs.getInt(2), rs.getString(3), amount, released, refunded, amount - released - refunded, rs.getString(7))
+        }
+
         fun parseId(text: String, field: String): UUID =
             runCatching { UUID.fromString(text) }.getOrElse { throw InvalidRequest("$field is not a valid id") }
     }

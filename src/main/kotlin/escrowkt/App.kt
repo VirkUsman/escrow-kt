@@ -104,6 +104,10 @@ private fun Route.escrowRoutes(deps: Deps) {
         val e = deps.db.tx { svc.getEscrow(it, id(call, "id")) }
         call.respondText(wire.encodeToString(e), ContentType.Application.Json)
     }
+    get("/reconcile") {
+        val report = deps.db.tx { Reconciliation.run(it) }
+        call.respondText(wire.encodeToString(report), ContentType.Application.Json, if (report.ok) HttpStatusCode.OK else HttpStatusCode.InternalServerError)
+    }
     post("/settlement/run") {
         call.mutating(deps) { _, _ ->
             val r = deps.sweeper.sweep()

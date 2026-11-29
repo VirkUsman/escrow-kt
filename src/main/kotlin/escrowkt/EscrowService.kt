@@ -94,6 +94,47 @@ class EscrowService(private val clock: Clock = Clock.systemUTC()) {
         return EscrowView(id.toString(), head[0] as String, head[1] as String, head[2] as String?, head[3] as Int, head[4] as String, milestones)
     }
 
+    /**
+     * Funds a PENDING milestone with its full amount. The state change is one conditional UPDATE,
+     * so two concurrent fund calls cannot both win; the loser finds the row already FUNDED and is
+     * told so. The ledger entry moves the money from outside into the escrow's holding account.
+     */
+    fun fund(c: Connection, escrowId: UUID, milestoneId: UUID): MilestoneView {
+        val amount = c.prepareStatement(
+            "UPDATE milestones SET state = 'FUNDED', funded_at = ? WHERE id = ? AND escrow_id = ? AND state = 'PENDING' RETURNING amount",
+        ).use { ps ->
+            ps.setTimestamp(1, java.sql.Timestamp.from(clock.instant()))
+            ps.setObject(2, milestoneId); ps.setObject(3, escrowId)
+            ps.executeQuery().use { rs -> if (rs.next()) rs.getLong(1) else null }
+        } ?: throw whyNotAllowed(c, escrowId, milestoneId, Action.FUND)
+        Ledger.post(
+            c, "FUND",
+            listOf(Line(Accounts.EXTERNAL, -amount), Line(Accounts.holding(escrowId), amount)),
+            escrowId, milestoneId,
+        )
+        return milestone(c, milestoneId)
+    }
+
+    /** Why a conditional UPDATE matched no row: the milestone is missing, or it is in the wrong state. */
+    internal fun whyNotAllowed(c: Connection, escrowId: UUID, milestoneId: UUID, action: Action): RuntimeException {
+        val state = c.prepareStatement("SELECT state FROM milestones WHERE id = ? AND escrow_id = ?").use { ps ->
+            ps.setObject(1, milestoneId); ps.setObject(2, escrowId)
+            ps.executeQuery().use { rs -> if (rs.next()) MilestoneState.valueOf(rs.getString(1)) else null }
+        } ?: return NotFound("milestone $milestoneId does not belong to escrow $escrowId")
+        return runCatching { Transitions.refuseIfNotAllowed(state, action) }.exceptionOrNull() as? RuntimeException
+            ?: IllegalTransition("CONFLICT", "milestone changed while the request was running")
+    }
+
+    fun milestone(c: Connection, id: UUID): MilestoneView =
+        c.prepareStatement("SELECT id, seq, title, amount, released_amount, refunded_amount, state FROM milestones WHERE id = ?").use { ps ->
+            ps.setObject(1, id)
+            ps.executeQuery().use { rs ->
+                if (!rs.next()) throw NotFound("milestone $id does not exist")
+                val amount = rs.getLong(4); val released = rs.getLong(5); val refunded = rs.getLong(6)
+                MilestoneView(rs.getString(1), rs.getInt(2), rs.getString(3), amount, released, refunded, amount - released - refunded, rs.getString(7))
+            }
+        }
+
     private fun partyExists(c: Connection, id: UUID): Boolean =
         c.prepareStatement("SELECT 1 FROM parties WHERE id = ?").use { ps -> ps.setObject(1, id); ps.executeQuery().use { it.next() } }
 

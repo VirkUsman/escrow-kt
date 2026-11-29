@@ -34,22 +34,25 @@ object Ledger {
     ): Long {
         val total = lines.sumOf { it.amount }
         if (lines.size < 2 || total != 0L) throw LedgerImbalance("entry '$kind' does not balance: sum $total over ${lines.size} lines")
-        val id = c.prepareStatement(
-            "INSERT INTO journal_entries (kind, escrow_id, milestone_id, memo) VALUES (?, ?, ?, ?) RETURNING id",
+        // One statement, one round trip: the entry and all its lines are inserted together.
+        return c.prepareStatement(
+            """
+            WITH e AS (
+                INSERT INTO journal_entries (kind, escrow_id, milestone_id, memo) VALUES (?, ?, ?, ?) RETURNING id
+            )
+            INSERT INTO ledger_lines (entry_id, account, amount)
+            SELECT e.id, t.account, t.amount FROM e, unnest(?::text[], ?::bigint[]) AS t(account, amount)
+            RETURNING entry_id
+            """.trimIndent(),
         ).use { ps ->
             ps.setString(1, kind)
             ps.setObject(2, escrowId)
             ps.setObject(3, milestoneId)
             ps.setString(4, memo)
+            ps.setArray(5, c.createArrayOf("text", lines.map { it.account }.toTypedArray()))
+            ps.setArray(6, c.createArrayOf("bigint", lines.map { it.amount }.toTypedArray()))
             ps.executeQuery().use { it.next(); it.getLong(1) }
         }
-        c.prepareStatement("INSERT INTO ledger_lines (entry_id, account, amount) VALUES (?, ?, ?)").use { ps ->
-            for (l in lines) {
-                ps.setLong(1, id); ps.setString(2, l.account); ps.setLong(3, l.amount); ps.addBatch()
-            }
-            ps.executeBatch()
-        }
-        return id
     }
 
     fun balance(c: Connection, account: String): Long =

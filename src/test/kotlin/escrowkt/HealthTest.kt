@@ -17,4 +17,4 @@ class HealthTest {
     }
 }
 
-fun testDeps(): Deps = Deps(TestDb.db, EscrowService(), IdempotentExecutor(TestDb.db))
+fun testDeps(): Deps = Deps(TestDb.db, EscrowService(), IdempotentExecutor(TestDb.db), SettlementSweeper(TestDb.db))

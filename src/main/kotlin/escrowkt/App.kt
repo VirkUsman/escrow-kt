@@ -24,7 +24,7 @@ import kotlinx.serialization.json.Json
 import java.sql.Connection
 import java.util.UUID
 
-class Deps(val db: Db, val service: EscrowService, val idempotency: IdempotentExecutor)
+class Deps(val db: Db, val service: EscrowService, val idempotency: IdempotentExecutor, val sweeper: SettlementSweeper)
 
 @Serializable
 data class ErrorBody(val error: String, val message: String)
@@ -34,6 +34,9 @@ data class CreateParty(val name: String)
 
 @Serializable
 data class AmountBody(val amount: Long? = null)
+
+@Serializable
+data class SweepBody(val paidItems: Int, val batches: Int, val amount: Long)
 
 @Serializable
 data class OpenDispute(val openedBy: String, val reason: String)
@@ -100,6 +103,12 @@ private fun Route.escrowRoutes(deps: Deps) {
     get("/escrows/{id}") {
         val e = deps.db.tx { svc.getEscrow(it, id(call, "id")) }
         call.respondText(wire.encodeToString(e), ContentType.Application.Json)
+    }
+    post("/settlement/run") {
+        call.mutating(deps) { _, _ ->
+            val r = deps.sweeper.sweep()
+            HttpStatusCode.OK to wire.encodeToString(SweepBody(r.items, r.batches, r.amount))
+        }
     }
     route("/escrows/{id}/milestones/{mid}") {
         post("/fund") {

@@ -13,6 +13,6 @@ fun main() {
     val db = Db.connect(url, user, password)
     Db.migrate(db.dataSource)
     val clock = Clock.systemUTC()
-    val deps = Deps(db, EscrowService(clock), IdempotentExecutor(db, clock))
+    val deps = Deps(db, EscrowService(clock), IdempotentExecutor(db, clock), SettlementSweeper(db, clock))
     embeddedServer(Netty, port = port) { module(deps) }.start(wait = true)
 }
